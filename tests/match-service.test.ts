@@ -108,4 +108,33 @@ describe('MatchService', () => {
     if (timeout?.ok) expect(timeout.events[0]).toMatchObject({ type: 'turnTimedOut', unitId: 'A1', team: 'teamA' });
     expect(service.getMatchState('match-1')!.turnDeadlineMs).toBe(now + 60_000);
   });
+
+  it('uses 180s turn duration for HUMAN_VS_AGENT mode and supports custom turnDurationMs', () => {
+    let now = 20_000;
+    const service = new MatchService(() => now);
+    const agentState = service.createMatch({ ...input('agent-match'), mode: 'HUMAN_VS_AGENT' });
+    expect(agentState.mode).toBe('HUMAN_VS_AGENT');
+    expect(agentState.turnDurationMs).toBe(180_000);
+    expect(agentState.turnDeadlineMs).toBe(now + 180_000);
+
+    now += 10_000;
+    const endTurn = submit(service, 'agent-match', actor('A'), { type: 'EndTurn', unitId: agentState.activeUnitId! });
+    expect(endTurn.ok).toBe(true);
+    if (endTurn.ok) {
+      expect(endTurn.state.turnDeadlineMs).toBe(now + 180_000);
+      expect(endTurn.state.turnDurationMs).toBe(180_000);
+    }
+
+    now += 180_000;
+    const timeout = service.handleTurnTimeout('agent-match', now);
+    expect(timeout?.ok).toBe(true);
+    if (timeout?.ok) {
+      expect(timeout.state.turnDeadlineMs).toBe(now + 180_000);
+    }
+
+    const custom = service.createMatch({ ...input('custom-match'), turnDurationMs: 45_000 });
+    expect(custom.mode).toBe('HUMAN_VS_HUMAN');
+    expect(custom.turnDurationMs).toBe(45_000);
+    expect(custom.turnDeadlineMs).toBe(now + 45_000);
+  });
 });

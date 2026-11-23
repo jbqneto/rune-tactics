@@ -1634,9 +1634,13 @@ export class UnitRenderer {
     for (const mat of visual.controller.getMaterials()) {
       mat.opacity = opacity;
       mat.transparent = isTransparent;
-      mat.depthWrite = !isTransparent;
+      // Always write depth for living units (even dimmed at 0.75) so water planes or terrain behind never punch through
+      mat.depthWrite = visual.alive ? true : !isTransparent;
       mat.needsUpdate = true;
     }
+    visual.root.traverse((obj) => {
+      obj.renderOrder = 10;
+    });
   }
 
   private setFlash(visual: UnitVisual, intensity: number, colorHex = 0xffffff): void {
@@ -1732,6 +1736,9 @@ export class UnitRenderer {
     const root = new THREE.Group();
     const bodyGroup = new THREE.Group();
     const proceduralGroup = new THREE.Group();
+    root.renderOrder = 10;
+    bodyGroup.renderOrder = 10;
+    proceduralGroup.renderOrder = 10;
     bodyGroup.add(proceduralGroup);
     root.add(bodyGroup);
 

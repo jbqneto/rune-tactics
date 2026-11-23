@@ -1,10 +1,11 @@
 import '../config/env.js';
 import { createHmac, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
-import { PVP_INVITE_CODE_LENGTH } from '../../../src/config/gameConfig.js';
+import { PVP_INVITE_CODE_LENGTH, PVP_PAIRING_CODE_LENGTH } from '../../../src/config/gameConfig.js';
+import type { PvPMatchMode } from '../../../src/shared/pvpTypes.js';
 
 export type SessionActorType = 'human' | 'mcp-agent';
 export interface SessionIdentity { actorId: string; displayName: string; actorType: SessionActorType; issuedAt: number; expiresAt: number }
-export interface InviteRoom { roomId: string; phase: string; playersCount: number }
+export interface InviteRoom { roomId: string; phase: string; playersCount: number; mode?: PvPMatchMode }
 const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 export const DEV_FALLBACK_SECRET = 'rune-tactics-dev-fallback-secret-pvp-v6';
@@ -26,7 +27,7 @@ export class SessionTokenService {
 
   createSession(displayName?: unknown, actorType?: unknown, now = Date.now()): { sessionToken: string; actorId: string; displayName: string; actorType: SessionActorType; expiresAt: number } {
     if (actorType !== undefined && actorType !== 'human' && actorType !== 'mcp-agent') throw new Error('Invalid actorType');
-    const safeName = typeof displayName === 'string' ? displayName.trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 20) : '';
+    const safeName = typeof displayName === 'string' ? displayName.trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 48) : '';
     const identity: SessionIdentity = { actorId: randomUUID(), displayName: safeName.length >= 2 ? safeName : 'Commander', actorType: actorType ?? 'human', issuedAt: now, expiresAt: now + SESSION_TTL_MS };
     const payload = Buffer.from(JSON.stringify(identity)).toString('base64url');
     return { sessionToken: `${payload}.${this.sign(payload)}`, actorId: identity.actorId, displayName: identity.displayName, actorType: identity.actorType, expiresAt: identity.expiresAt };
@@ -50,6 +51,23 @@ export class SessionTokenService {
     let code: string;
     do { code = `RT-${Array.from({ length: PVP_INVITE_CODE_LENGTH }, () => INVITE_ALPHABET[randomInt(INVITE_ALPHABET.length)]).join('')}`; } while (this.roomsByInvite.has(code));
     return code;
+  }
+
+  generatePairingCode(): string {
+    return Array.from({ length: PVP_PAIRING_CODE_LENGTH }, () => INVITE_ALPHABET[randomInt(INVITE_ALPHABET.length)]).join('');
+  }
+
+  hashPairingCode(code: string): string {
+    return createHmac('sha256', this.secret).update(`pairing:${code.trim().toUpperCase()}`).digest('hex');
+  }
+
+  verifyPairingCode(code: unknown, hash: string | null | undefined): boolean {
+    if (typeof code !== 'string' || !hash) return false;
+    const normalized = code.trim().toUpperCase();
+    if (!normalized) return false;
+    const computed = Buffer.from(this.hashPairingCode(normalized), 'utf8');
+    const expected = Buffer.from(hash, 'utf8');
+    return computed.length === expected.length && timingSafeEqual(computed, expected);
   }
 
   registerRoom(inviteCode: string, room: InviteRoom): void { this.roomsByInvite.set(this.normalizeInviteCode(inviteCode), { ...room }); }

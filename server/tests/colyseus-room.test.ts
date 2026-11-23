@@ -32,8 +32,8 @@ async function start(matches = new MatchService()) {
   const ws = `ws://127.0.0.1:${address.port}`;
   return { ...services, base, clientA: new Client(ws), clientB: new Client(ws) };
 }
-async function issue(base: string, displayName: string) {
-  const response = await fetch(`${base}/api/pvp/session`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ displayName }) });
+async function issue(base: string, displayName: string, actorType: 'human' | 'mcp-agent' = 'human') {
+  const response = await fetch(`${base}/api/pvp/session`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ displayName, actorType }) });
   expect(response.status).toBe(201);
   return response.json() as Promise<{ sessionToken: string; actorId: string }>;
 }
@@ -188,10 +188,226 @@ describe('Colyseus PvP room integration', () => {
       expect(await reserved.text()).not.toContain('deployment frontend');
       const apiFallback = await fetch(`${app.base}/api/unknown`, { headers: { accept: 'text/html' } });
       expect(await apiFallback.text()).not.toContain('deployment frontend');
+
+      const guideRes = await fetch(`${app.base}/agent-guide.md`);
+      expect(guideRes.status).toBe(200);
+      expect(guideRes.headers.get('content-type')).toContain('text/markdown');
+      expect(await guideRes.text()).toContain('Manual de Regras do Jogo');
+
+      const instructionsRes = await fetch(`${app.base}/instructions.md`);
+      expect(instructionsRes.status).toBe(200);
+      expect(await instructionsRes.text()).toContain('Manual de Regras do Jogo');
     } finally {
       if (previousDist === undefined) delete process.env.FRONTEND_DIST; else process.env.FRONTEND_DIST = previousDist;
       if (previousOrigins === undefined) delete process.env.ALLOWED_ORIGINS; else process.env.ALLOWED_ORIGINS = previousOrigins;
       rmSync(frontendDist, { recursive: true, force: true });
     }
+  });
+
+  it('enforces HUMAN_VS_AGENT pairing code, seat B reservation, regeneration, 180s timer, and room limits', async () => {
+    const prevMaxRooms = process.env.PVP_MAX_ROOMS;
+    process.env.PVP_MAX_ROOMS = '2';
+    try {
+      const app = await start();
+      const humanA = await issue(app.base, 'Host Human', 'human');
+      const humanB = await issue(app.base, 'Intruder Human', 'human');
+      const agent1 = await issue(app.base, 'Bot 1', 'mcp-agent');
+      const agent2 = await issue(app.base, 'Bot 2', 'mcp-agent');
+
+      const badMode = await fetch(`${app.base}/api/pvp/rooms`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionToken: humanA.sessionToken, mode: 'INVALID_MODE' }),
+      });
+      expect(badMode.status).toBe(400);
+
+      const createdRes = await fetch(`${app.base}/api/pvp/rooms`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionToken: humanA.sessionToken, mode: 'HUMAN_VS_AGENT' }),
+      });
+      expect(createdRes.status).toBe(201);
+      const created = await createdRes.json() as { roomId: string; inviteCode: string; mode: string; pairingCode: string; pairingExpiresAt: number };
+      expect(created.mode).toBe('HUMAN_VS_AGENT');
+      expect(created.pairingCode).toMatch(/^[A-HJ-NP-Z2-9]{6}$/);
+      expect(created.pairingExpiresAt).toBeGreaterThan(Date.now());
+
+      const lookupRes = await fetch(`${app.base}/api/pvp/rooms/${created.inviteCode}`, {
+        headers: { authorization: `Bearer ${agent1.sessionToken}` },
+      });
+      const lookup = await lookupRes.json() as Record<string, unknown>;
+      expect(lookup).toMatchObject({ roomId: created.roomId, mode: 'HUMAN_VS_AGENT', phase: 'WAITING_FOR_PLAYER' });
+      expect(lookup).not.toHaveProperty('pairingCode');
+
+      const roomA = await app.clientA.joinById(created.roomId, { sessionToken: humanA.sessionToken, inviteCode: created.inviteCode }, PvPRoomState);
+      roomA.onMessage('*', () => {});
+
+      // Second human cannot take Seat B
+      await expect(app.clientB.joinById(created.roomId, { sessionToken: humanB.sessionToken, inviteCode: created.inviteCode }, PvPRoomState)).rejects.toThrow();
+
+      // Invalid pairing code rejected
+      await expect(app.clientB.joinById(created.roomId, { sessionToken: agent1.sessionToken, inviteCode: created.inviteCode, pairingCode: 'WRONG1' }, PvPRoomState)).rejects.toThrow();
+
+      // Non-owner cannot regenerate pairing code
+      const forbiddenRegen = await fetch(`${app.base}/api/pvp/rooms/${created.inviteCode}/pairing/regenerate`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${humanB.sessionToken}` },
+      });
+      expect(forbiddenRegen.status).toBe(403);
+
+      // Owner regenerates pairing code
+      const regenRes = await fetch(`${app.base}/api/pvp/rooms/${created.inviteCode}/pairing/regenerate`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${humanA.sessionToken}` },
+      });
+      expect(regenRes.status).toBe(200);
+      const regen = await regenRes.json() as { inviteCode: string; pairingCode: string; pairingExpiresAt: number };
+      expect(regen.pairingCode).toMatch(/^[A-HJ-NP-Z2-9]{6}$/);
+
+      // Old pairing code is now invalid
+      await expect(app.clientB.joinById(created.roomId, { sessionToken: agent1.sessionToken, inviteCode: created.inviteCode, pairingCode: created.pairingCode }, PvPRoomState)).rejects.toThrow();
+
+      // New pairing code works for mcp-agent on Seat B
+      const roomB = await app.clientB.joinById(created.roomId, { sessionToken: agent1.sessionToken, inviteCode: created.inviteCode, pairingCode: regen.pairingCode }, PvPRoomState);
+      roomB.onMessage('*', () => {});
+      await until(() => roomB.state.roomPhase === 'CHARACTER_SELECTION' ? true : null, 'character selection');
+      await until(() => roomA.state.pairingConsumed ? true : null, 'roomA pairing consumed');
+      expect(roomA.state.pairingConsumed).toBe(true);
+      expect(roomA.state.seats.get('B')?.reservedActorType).toBe('mcp-agent');
+
+      // Cannot regenerate once Seat B is bound
+      const conflictRegen = await fetch(`${app.base}/api/pvp/rooms/${created.inviteCode}/pairing/regenerate`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${humanA.sessionToken}` },
+      });
+      expect(conflictRegen.status).toBe(409);
+
+      // Another agent cannot reuse consumed pairing code
+      await expect(new Client(app.base.replace('http://', 'ws://')).joinById(created.roomId, { sessionToken: agent2.sessionToken, inviteCode: created.inviteCode, pairingCode: regen.pairingCode }, PvPRoomState)).rejects.toThrow();
+
+      // Match starts with 180s turn duration
+      const initA = message<any>(roomA, 'matchInit');
+      const readyPhase = message<any>(roomA, 'lobbyState', (v) => v.phase === 'WAITING_FOR_READY');
+      roomA.send('selectClasses', ['knight', 'archer', 'mage']);
+      roomB.send('selectClasses', ['cleric', 'knight', 'archer']);
+      await readyPhase;
+      roomA.send('setReady', true);
+      roomB.send('setReady', true);
+      const started = await initA;
+      expect(started.state.mode).toBe('HUMAN_VS_AGENT');
+      expect(started.state.turnDurationMs).toBe(180_000);
+
+      // Room creation limit (PVP_MAX_ROOMS = 2)
+      const second = await fetch(`${app.base}/api/pvp/rooms`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionToken: humanA.sessionToken }),
+      });
+      expect(second.status).toBe(201);
+      const third = await fetch(`${app.base}/api/pvp/rooms`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionToken: humanA.sessionToken }),
+      });
+      expect(third.status).toBe(429);
+    } finally {
+      if (prevMaxRooms === undefined) delete process.env.PVP_MAX_ROOMS;
+      else process.env.PVP_MAX_ROOMS = prevMaxRooms;
+    }
+  }, 20000);
+
+  it('supports AGENT_VS_AGENT dual pairing codes and spectator mode', async () => {
+    const app = await start();
+    const owner = await (await fetch(`${app.base}/api/pvp/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ displayName: 'SpectatorHost' }),
+    })).json() as { sessionToken: string };
+
+    const agent1 = await (await fetch(`${app.base}/api/pvp/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ displayName: 'ClaudeBot', actorType: 'mcp-agent' }),
+    })).json() as { sessionToken: string };
+
+    const agent2 = await (await fetch(`${app.base}/api/pvp/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ displayName: 'GeminiBot', actorType: 'mcp-agent' }),
+    })).json() as { sessionToken: string };
+
+    // Create AGENT_VS_AGENT room
+    const createRes = await fetch(`${app.base}/api/pvp/rooms`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionToken: owner.sessionToken, mode: 'AGENT_VS_AGENT' }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = await createRes.json() as {
+      roomId: string;
+      inviteCode: string;
+      pairingCodeA: string;
+      pairingCodeB: string;
+      pairingExpiresAt: number;
+    };
+    expect(created.pairingCodeA).toMatch(/^[A-HJ-NP-Z2-9]{6}$/);
+    expect(created.pairingCodeB).toMatch(/^[A-HJ-NP-Z2-9]{6}$/);
+    expect(created.pairingCodeA).not.toBe(created.pairingCodeB);
+
+    // Host joins as spectator
+    const spectatorRoom = await app.clientA.joinById(created.roomId, {
+      sessionToken: owner.sessionToken,
+      inviteCode: created.inviteCode,
+    }, PvPRoomState);
+    expect(spectatorRoom.state.seats.get('A')?.actorId).toBeFalsy();
+    expect(spectatorRoom.state.seats.get('B')?.actorId).toBeFalsy();
+
+    // Agent 1 joins with pairingCodeA
+    const client1 = new Client(app.base.replace('http://', 'ws://'));
+    const room1 = await client1.joinById(created.roomId, {
+      sessionToken: agent1.sessionToken,
+      inviteCode: created.inviteCode,
+      pairingCode: created.pairingCodeA,
+    }, PvPRoomState);
+    const seatMsg1 = await message<{ seat: string }>(room1, 'assignedSeat');
+    expect(seatMsg1.seat).toBe('A');
+
+    // Agent 2 joins with pairingCodeB
+    const client2 = new Client(app.base.replace('http://', 'ws://'));
+    const room2 = await client2.joinById(created.roomId, {
+      sessionToken: agent2.sessionToken,
+      inviteCode: created.inviteCode,
+      pairingCode: created.pairingCodeB,
+    }, PvPRoomState);
+    const seatMsg2 = await message<{ seat: string }>(room2, 'assignedSeat');
+    expect(seatMsg2.seat).toBe('B');
+
+    // Room transitions to CHARACTER_SELECTION
+    await until(() => spectatorRoom.state.roomPhase === 'CHARACTER_SELECTION' ? true : null, 'character selection');
+
+    // Both agents draft & ready
+    const initSpec = message<any>(spectatorRoom, 'matchInit');
+    const init1 = message<any>(room1, 'matchInit');
+    const init2 = message<any>(room2, 'matchInit');
+
+    room1.send('selectClasses', ['knight', 'archer', 'mage']);
+    room2.send('selectClasses', ['cleric', 'knight', 'archer']);
+    await until(() => spectatorRoom.state.roomPhase === 'WAITING_FOR_READY' ? true : null, 'waiting for ready');
+
+    room1.send('setReady', true);
+    room2.send('setReady', true);
+
+    const [startedSpec, started1, started2] = await Promise.all([initSpec, init1, init2]);
+    expect(startedSpec.mySeat).toBe('spectator');
+    expect(startedSpec.legalActions).toBeNull();
+    expect(startedSpec.state.mode).toBe('AGENT_VS_AGENT');
+    expect(started1.mySeat).toBe('A');
+    expect(started2.mySeat).toBe('B');
+
+    // Spectator disconnect does NOT pause the match
+    spectatorRoom.leave();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(room1.state.pausedRemainingTurnMs).toBe(0);
+    expect(room1.state.roomPhase).toBe('IN_PROGRESS');
   });
 });

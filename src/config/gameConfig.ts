@@ -25,8 +25,11 @@ export const PVP_DEFAULT_MAP_ID = 'forgotten-swamp';
 export const PVP_TEAM_SIZE = 3;
 export const PVP_HERO_CLASSES = ['knight', 'archer', 'mage', 'cleric'] as const;
 export const PVP_TURN_DURATION_MS = 60_000;
+export const PVP_AGENT_TURN_DURATION_MS = 180_000;
 export const PVP_RECONNECT_GRACE_SECONDS = 90;
 export const PVP_INVITE_CODE_LENGTH = 8;
+export const PVP_PAIRING_CODE_LENGTH = 6;
+export const PVP_PAIRING_TTL_MS = 10 * 60 * 1000;
 
 const obstacles = (kind: ObstacleKind, blocksLos: boolean, cells: [number, number][]): ObstacleDef[] =>
   cells.map(([x, y]) => ({ pos: { x, y }, kind, blocksLos }));

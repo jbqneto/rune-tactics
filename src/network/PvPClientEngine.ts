@@ -20,6 +20,7 @@ import {
   type ObservableMatchState,
   type PlayerSeat,
   type PvPGameplayEvent,
+  type PvPTeam,
 } from '../shared/pvpTypes';
 import type { ColyseusMatchClient, MatchEventsPayload, MatchInitPayload } from './ColyseusMatchClient';
 
@@ -27,8 +28,10 @@ export interface IPvPCommandSender {
   sendCommand(envelope: CommandEnvelope): void;
 }
 
+export type ClientPerspectiveSeat = PlayerSeat | 'spectator';
+
 export interface PvPClientEngineOptions {
-  mySeat: PlayerSeat;
+  mySeat: ClientPerspectiveSeat;
   client?: ColyseusMatchClient | (IPvPCommandSender & {
     onMatchInit?: (cb: (data: MatchInitPayload) => void) => () => void;
     onMatchEvents?: (cb: (data: MatchEventsPayload) => void) => () => void;
@@ -41,7 +44,7 @@ export interface PvPClientEngineOptions {
 }
 
 export class PvPClientEngine implements IGameEngine {
-  private mySeat: PlayerSeat;
+  private mySeat: ClientPerspectiveSeat;
   private client: IPvPCommandSender | null = null;
   private matchState: ObservableMatchState | null = null;
   private legalActions: LegalActionsSnapshot | null = null;
@@ -69,12 +72,16 @@ export class PvPClientEngine implements IGameEngine {
     }
   }
 
-  setSeat(seat: PlayerSeat): void {
+  setSeat(seat: ClientPerspectiveSeat): void {
     this.mySeat = seat;
   }
 
-  getSeat(): PlayerSeat {
+  getSeat(): ClientPerspectiveSeat {
     return this.mySeat;
+  }
+
+  isSpectator(): boolean {
+    return this.mySeat === 'spectator';
   }
 
   getInFlightCommandId(): string | null {
@@ -158,14 +165,29 @@ export class PvPClientEngine implements IGameEngine {
       return this.createEmptySnapshot();
     }
 
-    const myTeam = seatToTeam(this.mySeat);
-    const opponentSeat: PlayerSeat = this.mySeat === 'A' ? 'B' : 'A';
+    const isSpectator = this.mySeat === 'spectator';
+    const effectiveSeat: PlayerSeat = isSpectator ? 'A' : (this.mySeat as PlayerSeat);
+    const myTeam: PvPTeam = isSpectator ? 'teamA' : seatToTeam(this.mySeat as PlayerSeat);
+    const opponentSeat: PlayerSeat = effectiveSeat === 'A' ? 'B' : 'A';
 
     let phase: Phase;
     let turnState: TurnState;
     let winner: Team | null = null;
 
-    if (this.matchState.winnerSeat) {
+    if (isSpectator) {
+      if (this.matchState.winnerSeat || this.matchState.winnerTeam) {
+        phase = 'victory';
+        turnState = 'victory';
+        winner = (this.matchState.winnerSeat === 'A' || this.matchState.winnerTeam === 'teamA') ? 'player' : 'enemy';
+      } else if (this.matchState.phase === 'FINISHED') {
+        phase = 'defeat';
+        turnState = 'defeat';
+        winner = null;
+      } else {
+        phase = 'enemy';
+        turnState = 'enemy_activation';
+      }
+    } else if (this.matchState.winnerSeat) {
       if (this.matchState.winnerSeat === this.mySeat) {
         phase = 'victory';
         turnState = 'victory';
@@ -250,7 +272,7 @@ export class PvPClientEngine implements IGameEngine {
       pvp: {
         matchId: this.matchState.matchId,
         revision: this.matchState.revision,
-        mySeat: this.mySeat,
+        mySeat: effectiveSeat,
         activeSeat: this.matchState.activeSeat,
         winnerSeat: this.matchState.winnerSeat,
         turnDeadlineMs: this.matchState.turnDeadlineMs,
@@ -565,6 +587,9 @@ export class PvPClientEngine implements IGameEngine {
   // ---------------------------------------------------------------------------
 
   private dispatchCommand(command: GameCommand): ActionResult {
+    if (this.mySeat === 'spectator') {
+      return { ok: false, reason: 'Spectators cannot execute actions' };
+    }
     if (this.inFlightCommandId !== null) {
       return { ok: false, reason: 'Command already in flight' };
     }
@@ -599,7 +624,9 @@ export class PvPClientEngine implements IGameEngine {
   }
 
   private enqueuePvPEvents(events: PvPGameplayEvent[]): void {
-    const myTeam = seatToTeam(this.mySeat);
+    const isSpectator = this.mySeat === 'spectator';
+    const effectiveSeat: PlayerSeat = isSpectator ? 'A' : (this.mySeat as PlayerSeat);
+    const myTeam = isSpectator ? 'teamA' : seatToTeam(this.mySeat as PlayerSeat);
     for (const event of events) {
       switch (event.type) {
         case 'unitMoved':
@@ -658,7 +685,7 @@ export class PvPClientEngine implements IGameEngine {
         case 'battleEnded':
           this.eventQueue.push({
             type: 'battleEnded',
-            winner: (event.winnerTeam === myTeam || event.winnerSeat === this.mySeat) ? 'player' : 'enemy',
+            winner: (event.winnerTeam === myTeam || event.winnerSeat === effectiveSeat) ? 'player' : 'enemy',
           });
           break;
         case 'turnTimedOut':
@@ -669,12 +696,14 @@ export class PvPClientEngine implements IGameEngine {
   }
 
   private createEmptySnapshot(): GameStateSnapshot {
+    const isSpectator = this.mySeat === 'spectator';
+    const effectiveSeat: PlayerSeat = isSpectator ? 'A' : (this.mySeat as PlayerSeat);
     return {
       mode: 'pvp',
       pvp: {
         matchId: '',
         revision: 0,
-        mySeat: this.mySeat,
+        mySeat: effectiveSeat,
         activeSeat: null,
         winnerSeat: null,
         turnDeadlineMs: null,

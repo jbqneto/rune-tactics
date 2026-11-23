@@ -19,6 +19,16 @@ import type {
   UnitState,
   UnitType,
 } from '../shared/types';
+import type { PvPGameplayEvent } from '../shared/pvpTypes';
+import { buildAgentConfigSnippet, buildAgentPrompt, type VsAiAgentKind } from './VsAiWizardOverlay';
+
+export interface McpInstructionsContext {
+  mcpUrl: string;
+  roomId: string;
+  pairingCode?: string | null;
+  pairingConsumed?: boolean;
+  agentKind?: VsAiAgentKind;
+}
 
 export interface MapViewerEntry {
   id: string;
@@ -35,6 +45,7 @@ export interface HudCallbacks {
   onNewCampaign: () => void;
   onContinueCampaign: () => void;
   onQuickBattle: () => void;
+  onVsAi?: () => void;
   onOpenMenu: () => void;
   onAllocateAttribute: (heroId: string, attr: AttributeKey) => void;
   onAdvanceStage: () => void;
@@ -43,6 +54,8 @@ export interface HudCallbacks {
   onSelectViewerMap?: (mapId: string) => void;
   onExitMapViewer?: () => void;
   onPvPBattle?: () => void;
+  onAgentVsAgent?: () => void;
+  onWatchMatch?: () => void;
   onForfeit?: () => void;
   onRequestRematch?: () => void;
 }
@@ -125,12 +138,49 @@ function getAttributeGainPreview(hero: CampaignHeroProgress, attr: AttributeKey)
   return `${progress}/3 to +1`;
 }
 
+/** Formats the latest PvP/MCP gameplay event into a discreet PT-BR summary. */
+export function formatMatchEventSummary(
+  events: readonly PvPGameplayEvent[],
+  units: readonly Pick<UnitState, 'id' | 'name'>[]
+): string | null {
+  if (!events || events.length === 0) return null;
+  const nameOf = (id: string) => units.find((u) => u.id === id)?.name ?? 'Unidade';
+
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev.type === 'skillUsed') {
+      const skillName = SKILLS[ev.skillId]?.name ?? ev.skillId;
+      return `${nameOf(ev.casterId)} lançou ${skillName}`;
+    }
+    if (ev.type === 'unitGuarded') {
+      return `${nameOf(ev.unitId)} utilizou Defender`;
+    }
+    if (ev.type === 'unitAttacked') {
+      return `Ataque causou ${ev.damage} de dano`;
+    }
+    if (ev.type === 'unitHealed') {
+      return `${nameOf(ev.casterId)} curou ${ev.amount} de HP`;
+    }
+    if (ev.type === 'unitMoved') {
+      return `${nameOf(ev.unitId)} movimentou-se`;
+    }
+    if (ev.type === 'unitDied') {
+      return `${nameOf(ev.unitId)} foi derrotado`;
+    }
+    if (ev.type === 'turnTimedOut') {
+      return 'Tempo esgotado — turno encerrado';
+    }
+  }
+  return null;
+}
+
 export class HudManager {
   readonly healthBarsLayer: HTMLDivElement;
 
   private readonly callbacks: HudCallbacks;
   private readonly hudTopEl: HTMLDivElement;
   private readonly hudBottomEl: HTMLDivElement;
+  private readonly alliesTitleEl: HTMLDivElement;
   private readonly heroRosterEl: HTMLDivElement;
   private readonly turnOrderTrackEl: HTMLDivElement;
   private readonly turnOrderOverflowEl: HTMLSpanElement;
@@ -147,12 +197,24 @@ export class HudManager {
   private readonly enemyTitleEl: HTMLSpanElement;
   private readonly enemyCountEl: HTMLSpanElement;
   private readonly enemyListEl: HTMLDivElement;
+  private readonly pvpAiStatusEl: HTMLDivElement;
+  private readonly pvpLastActionEl: HTMLDivElement;
+  private readonly btnMcpInstructions: HTMLButtonElement;
+  private readonly mcpInstructionsOverlay: HTMLDivElement;
   private readonly pvpPauseBannerEl: HTMLDivElement;
   private readonly pvpPauseTextEl: HTMLSpanElement;
   private readonly pvpReconnectingBannerEl: HTMLDivElement;
   private readonly pvpReconnectingTextEl: HTMLSpanElement;
+  private readonly spectatorBannerEl: HTMLDivElement;
+  private readonly spectatorBannerTextEl: HTMLSpanElement;
+  private readonly btnCloseSpectatorBanner: HTMLButtonElement | null;
+  private spectatorBannerDismissed = false;
   private currentMode: 'quick-battle' | 'campaign' | 'pvp' = 'quick-battle';
   private pvpOpponentInfo: { displayName?: string; actorType?: 'human' | 'mcp-agent' | string } | null = null;
+  private mcpContext: McpInstructionsContext | null = null;
+  private lastActionText: string | null = null;
+  private isSpectatorMode = false;
+  private spectatorAgents: { agentA: string; agentB: string } = { agentA: 'Agente 1', agentB: 'Agente 2' };
   private readonly unitCardEl: HTMLDivElement;
   private readonly moveBtn: HTMLButtonElement;
   private readonly attackBtn: HTMLButtonElement;
@@ -170,11 +232,24 @@ export class HudManager {
 
   // Overlays
   private readonly modeMenuOverlay: HTMLDivElement;
+  private readonly menuBadgeEl: HTMLDivElement;
+  private readonly menuTitleEl: HTMLHeadingElement;
+  private readonly menuSubtitleEl: HTMLParagraphElement;
+  private readonly menuViewMain: HTMLDivElement;
+  private readonly menuViewSingleplayer: HTMLDivElement;
+  private readonly menuViewMultiplayer: HTMLDivElement;
+  private readonly btnCatSingleplayer: HTMLButtonElement;
+  private readonly btnCatMultiplayer: HTMLButtonElement;
+  private readonly btnBackSingleplayer: HTMLButtonElement;
+  private readonly btnBackMultiplayer: HTMLButtonElement;
   private readonly btnNewCampaign: HTMLButtonElement;
   private readonly btnContinueCampaign: HTMLButtonElement;
   private readonly continueCampaignStageEl: HTMLSpanElement;
   private readonly btnQuickBattle: HTMLButtonElement;
   private readonly btnPvPBattle: HTMLButtonElement;
+  private readonly btnVsAi: HTMLButtonElement;
+  private readonly btnAgentVsAgent: HTMLButtonElement;
+  private readonly btnWatchMatch: HTMLButtonElement;
   private readonly btnMapViewer: HTMLButtonElement | null;
   private readonly mapViewerBarEl: HTMLDivElement | null;
   private readonly mapViewerListEl: HTMLDivElement | null;
@@ -207,7 +282,7 @@ export class HudManager {
           </div>
 
           <div class="hud-panel hud-allies-panel">
-            <div class="hud-section-title">Allies</div>
+            <div id="hud-allies-title" class="hud-section-title">Allies</div>
             <div id="hud-hero-roster" class="hud-hero-roster"></div>
           </div>
 
@@ -255,6 +330,9 @@ export class HudManager {
               <button id="btn-open-menu" class="hud-btn hud-btn-secondary hud-btn-sm" type="button" title="Return to mode selector">
                 Menu
               </button>
+              <button id="btn-mcp-instructions" class="hud-btn hud-btn-secondary hud-btn-sm hidden" type="button" title="Ver instruções e dados de conexão MCP">
+                Instruções MCP
+              </button>
             </div>
 
             <div class="hud-divider"></div>
@@ -263,6 +341,8 @@ export class HudManager {
               <span id="hud-enemies-title" class="hud-section-title">Enemies</span>
               <span id="hud-enemy-count" class="hud-enemy-count">0 / 0</span>
             </div>
+            <div id="hud-pvp-ai-status" class="hud-pvp-ai-status hidden"></div>
+            <div id="hud-pvp-last-action" class="hud-pvp-last-action hidden"></div>
             <div id="hud-enemy-list" class="hud-enemy-list"></div>
           </div>
         </div>
@@ -322,6 +402,15 @@ export class HudManager {
           <span id="hud-pvp-reconnecting-text">Connection lost — reconnecting...</span>
         </div>
       </div>
+      <div id="hud-spectator-banner" class="hud-pvp-banner hud-spectator-banner hidden" role="status">
+        <div class="hud-pvp-banner-content" style="display: flex; align-items: center; justify-content: space-between;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span class="hud-spectator-banner-icon">👁️</span>
+            <span id="hud-spectator-banner-text">MODO OBSERVADOR • AGENTE 1 vs AGENTE 2</span>
+          </div>
+          <button id="btn-close-spectator-banner" class="hud-spectator-banner-close" type="button" title="Fechar aviso do Modo Observador">✕</button>
+        </div>
+      </div>
 
       <div class="hud-viewport-warning" role="status">
         <div class="hud-panel hud-viewport-card">
@@ -337,25 +426,23 @@ export class HudManager {
       <!-- Main Menu / Mode Selector -->
       <div id="hud-mode-menu" class="hud-overlay hidden" data-interactive>
         <div class="hud-modal hud-menu-modal">
-          <div class="hud-menu-badge">THE ASHEN CAMPAIGN • PvE &amp; PvP</div>
-          <h2 class="hud-modal-title hud-menu-title">Rune Tactics</h2>
-          <p class="hud-modal-subtitle">Choose your game mode</p>
-          <div class="hud-menu-actions">
-            <button id="btn-new-campaign" class="hud-btn hud-btn-primary hud-btn-lg hud-menu-btn" type="button">
-              <span class="hud-menu-btn-title">New Campaign</span>
-              <span class="hud-menu-btn-desc">5 progressive stages, hero upgrades, and final boss</span>
+          <div id="hud-menu-badge" class="hud-menu-badge">CAMPANHA • PVP • AGENTES MCP</div>
+          <h2 id="hud-menu-title" class="hud-modal-title hud-menu-title">Rune Tactics</h2>
+          <p id="hud-menu-subtitle" class="hud-modal-subtitle">Escolha seu modo de jogo</p>
+
+          <!-- Main View -->
+          <div id="hud-menu-view-main" class="hud-menu-actions">
+            <button id="btn-cat-singleplayer" class="hud-btn hud-btn-secondary hud-btn-lg hud-menu-btn" type="button">
+              <span class="hud-menu-btn-title">Singleplayer</span>
+              <span class="hud-menu-btn-desc">Campanha solo de 5 estágios e Batalha Rápida</span>
             </button>
-            <button id="btn-continue-campaign" class="hud-btn hud-btn-secondary hud-btn-lg hud-menu-btn" type="button">
-              <span class="hud-menu-btn-title">Continue Campaign</span>
-              <span id="hud-continue-stage" class="hud-menu-btn-desc">No save found</span>
+            <button id="btn-cat-multiplayer" class="hud-btn hud-btn-secondary hud-btn-lg hud-menu-btn" type="button">
+              <span class="hud-menu-btn-title">Multiplayer</span>
+              <span class="hud-menu-btn-desc">PvP Online, Jogue contra a sua IA e Duelo de IAs</span>
             </button>
-            <button id="btn-quick-battle" class="hud-btn hud-btn-secondary hud-btn-lg hud-menu-btn" type="button">
-              <span class="hud-menu-btn-title">Quick Battle</span>
-              <span class="hud-menu-btn-desc">Standalone skirmish with randomized maps</span>
-            </button>
-            <button id="btn-pvp-battle" class="hud-btn hud-btn-secondary hud-btn-lg hud-menu-btn" type="button">
-              <span class="hud-menu-btn-title">Multiplayer PvP (3v3)</span>
-              <span class="hud-menu-btn-desc">Online tactical match against another player</span>
+            <button id="btn-watch-match" class="hud-btn hud-btn-secondary hud-btn-lg hud-menu-btn" type="button">
+              <span class="hud-menu-btn-title">Assistir Partida por ID (Espectador)</span>
+              <span class="hud-menu-btn-desc">Acesse uma partida já existente como espectador informando o Código da Sala (RT-XXXXXXXX)</span>
             </button>
             ${
               isDevEnv
@@ -366,11 +453,53 @@ export class HudManager {
                 : ''
             }
           </div>
+
+          <!-- Singleplayer Submenu -->
+          <div id="hud-menu-view-singleplayer" class="hud-menu-actions hidden">
+            <button id="btn-new-campaign" class="hud-btn hud-btn-secondary hud-btn-lg hud-menu-btn" type="button">
+              <span class="hud-menu-btn-title">Jogar Campanha</span>
+              <span class="hud-menu-btn-desc">Campanha solo de 5 estágios com evolução de heróis</span>
+            </button>
+            <button id="btn-continue-campaign" class="hud-btn hud-btn-secondary hud-btn-lg hud-menu-btn" type="button">
+              <span class="hud-menu-btn-title">Continuar Campanha</span>
+              <span id="hud-continue-stage" class="hud-menu-btn-desc">Nenhum progresso salvo</span>
+            </button>
+            <button id="btn-quick-battle" class="hud-btn hud-btn-secondary hud-btn-lg hud-menu-btn" type="button">
+              <span class="hud-menu-btn-title">Batalha Rápida</span>
+              <span class="hud-menu-btn-desc">Escaramuça avulsa em mapas aleatórios</span>
+            </button>
+            <button id="btn-back-singleplayer" class="hud-btn hud-btn-secondary hud-menu-back-btn" type="button">
+              ← Voltar ao Menu Principal
+            </button>
+          </div>
+
+          <!-- Multiplayer Submenu -->
+          <div id="hud-menu-view-multiplayer" class="hud-menu-actions hidden">
+            <button id="btn-pvp-battle" class="hud-btn hud-btn-secondary hud-btn-lg hud-menu-btn" type="button">
+              <span class="hud-menu-btn-title">PvP Online</span>
+              <span class="hud-menu-btn-desc">Batalha 3v3 em tempo real contra outro jogador humano</span>
+            </button>
+            <button id="btn-vs-ai" class="hud-btn hud-btn-primary hud-btn-lg hud-menu-btn hud-menu-btn--ai" type="button">
+              <span class="hud-menu-btn-title">Jogue contra a sua IA</span>
+              <span class="hud-menu-btn-desc">Desafie seu próprio agente de inteligência artificial para uma batalha tática. Conecte Claude, Codex ou outro agente compatível com MCP e descubra quem é o melhor estrategista.</span>
+            </button>
+            <button id="btn-agent-vs-agent" class="hud-btn hud-btn-secondary hud-btn-lg hud-menu-btn hud-menu-btn--ai" type="button">
+              <span class="hud-menu-btn-title">Duelo de IAs: Iniciar Partida</span>
+              <span class="hud-menu-btn-desc">Crie uma nova arena para dois agentes autônomos lutarem entre si (ex: Claude vs Gemini/Codex).</span>
+            </button>
+            <button id="btn-back-multiplayer" class="hud-btn hud-btn-secondary hud-menu-back-btn" type="button">
+              ← Voltar ao Menu Principal
+            </button>
+          </div>
+
           <button id="btn-menu-fullscreen" class="hud-btn hud-btn-secondary hud-btn-sm hud-menu-fullscreen hidden" type="button">
             Fullscreen (landscape)
           </button>
         </div>
       </div>
+
+      <!-- Reusable In-Match MCP Instructions Modal -->
+      <div id="hud-mcp-instructions-overlay" class="hud-overlay hidden" data-interactive></div>
 
       ${
         isDevEnv
@@ -418,6 +547,7 @@ export class HudManager {
     this.healthBarsLayer = container.querySelector('#health-bars') as HTMLDivElement;
     this.hudTopEl = container.querySelector('.hud-top') as HTMLDivElement;
     this.hudBottomEl = container.querySelector('.hud-bottom') as HTMLDivElement;
+    this.alliesTitleEl = container.querySelector('#hud-allies-title') as HTMLDivElement;
     this.heroRosterEl = container.querySelector('#hud-hero-roster') as HTMLDivElement;
     this.turnOrderTrackEl = container.querySelector('#hud-turn-order-track') as HTMLDivElement;
     this.turnOrderOverflowEl = container.querySelector('#hud-turn-order-overflow') as HTMLSpanElement;
@@ -434,6 +564,10 @@ export class HudManager {
     this.enemyTitleEl = container.querySelector('#hud-enemies-title') as HTMLSpanElement;
     this.enemyCountEl = container.querySelector('#hud-enemy-count') as HTMLSpanElement;
     this.enemyListEl = container.querySelector('#hud-enemy-list') as HTMLDivElement;
+    this.pvpAiStatusEl = container.querySelector('#hud-pvp-ai-status') as HTMLDivElement;
+    this.pvpLastActionEl = container.querySelector('#hud-pvp-last-action') as HTMLDivElement;
+    this.btnMcpInstructions = container.querySelector('#btn-mcp-instructions') as HTMLButtonElement;
+    this.mcpInstructionsOverlay = container.querySelector('#hud-mcp-instructions-overlay') as HTMLDivElement;
     watchModalOverlays(container);
     wireLandscapeButtons([
       container.querySelector<HTMLElement>('#btn-landscape-fullscreen'),
@@ -443,6 +577,9 @@ export class HudManager {
     this.pvpPauseTextEl = container.querySelector('#hud-pvp-pause-text') as HTMLSpanElement;
     this.pvpReconnectingBannerEl = container.querySelector('#hud-pvp-reconnecting-banner') as HTMLDivElement;
     this.pvpReconnectingTextEl = container.querySelector('#hud-pvp-reconnecting-text') as HTMLSpanElement;
+    this.spectatorBannerEl = container.querySelector('#hud-spectator-banner') as HTMLDivElement;
+    this.spectatorBannerTextEl = container.querySelector('#hud-spectator-banner-text') as HTMLSpanElement;
+    this.btnCloseSpectatorBanner = container.querySelector('#btn-close-spectator-banner') as HTMLButtonElement | null;
     this.unitCardEl = container.querySelector('#hud-unit-card') as HTMLDivElement;
     this.moveBtn = container.querySelector('#btn-move') as HTMLButtonElement;
     this.attackBtn = container.querySelector('#btn-attack') as HTMLButtonElement;
@@ -459,11 +596,25 @@ export class HudManager {
     this.feedbackEl = container.querySelector('#hud-combat-feedback') as HTMLDivElement;
 
     this.modeMenuOverlay = container.querySelector('#hud-mode-menu') as HTMLDivElement;
+    this.menuBadgeEl = container.querySelector('#hud-menu-badge') as HTMLDivElement;
+    this.menuTitleEl = container.querySelector('#hud-menu-title') as HTMLHeadingElement;
+    this.menuSubtitleEl = container.querySelector('#hud-menu-subtitle') as HTMLParagraphElement;
+    this.menuViewMain = container.querySelector('#hud-menu-view-main') as HTMLDivElement;
+    this.menuViewSingleplayer = container.querySelector('#hud-menu-view-singleplayer') as HTMLDivElement;
+    this.menuViewMultiplayer = container.querySelector('#hud-menu-view-multiplayer') as HTMLDivElement;
+    this.btnCatSingleplayer = container.querySelector('#btn-cat-singleplayer') as HTMLButtonElement;
+    this.btnCatMultiplayer = container.querySelector('#btn-cat-multiplayer') as HTMLButtonElement;
+    this.btnBackSingleplayer = container.querySelector('#btn-back-singleplayer') as HTMLButtonElement;
+    this.btnBackMultiplayer = container.querySelector('#btn-back-multiplayer') as HTMLButtonElement;
+
     this.btnNewCampaign = container.querySelector('#btn-new-campaign') as HTMLButtonElement;
     this.btnContinueCampaign = container.querySelector('#btn-continue-campaign') as HTMLButtonElement;
     this.continueCampaignStageEl = container.querySelector('#hud-continue-stage') as HTMLSpanElement;
     this.btnQuickBattle = container.querySelector('#btn-quick-battle') as HTMLButtonElement;
     this.btnPvPBattle = container.querySelector('#btn-pvp-battle') as HTMLButtonElement;
+    this.btnVsAi = container.querySelector('#btn-vs-ai') as HTMLButtonElement;
+    this.btnAgentVsAgent = container.querySelector('#btn-agent-vs-agent') as HTMLButtonElement;
+    this.btnWatchMatch = container.querySelector('#btn-watch-match') as HTMLButtonElement;
     this.btnMapViewer = container.querySelector('#btn-map-viewer') as HTMLButtonElement | null;
     this.mapViewerBarEl = container.querySelector('#hud-map-viewer-bar') as HTMLDivElement | null;
     this.mapViewerListEl = container.querySelector('#hud-map-viewer-list') as HTMLDivElement | null;
@@ -487,27 +638,68 @@ export class HudManager {
     this.undoMoveBtn.addEventListener('click', () => this.callbacks.onUndoMove());
     this.endTurnBtn.addEventListener('click', () => this.callbacks.onEndTurn());
     this.resetBtn.addEventListener('click', () => {
-      if (this.currentMode === 'pvp') {
+      if (this.isSpectatorMode) {
+        this.callbacks.onOpenMenu();
+      } else if (this.currentMode === 'pvp') {
         this.callbacks.onForfeit?.();
       } else {
         this.callbacks.onReset();
       }
     });
     this.menuBtn.addEventListener('click', () => this.callbacks.onOpenMenu());
+    this.btnCloseSpectatorBanner?.addEventListener('click', () => {
+      this.spectatorBannerDismissed = true;
+      this.spectatorBannerEl.classList.add('hidden');
+    });
+
+    this.btnCatSingleplayer.addEventListener('click', () => this.switchModeMenuView('singleplayer'));
+    this.btnCatMultiplayer.addEventListener('click', () => this.switchModeMenuView('multiplayer'));
+    this.btnBackSingleplayer.addEventListener('click', () => this.switchModeMenuView('main'));
+    this.btnBackMultiplayer.addEventListener('click', () => this.switchModeMenuView('main'));
 
     this.btnNewCampaign.addEventListener('click', () => this.callbacks.onNewCampaign());
     this.btnContinueCampaign.addEventListener('click', () => this.callbacks.onContinueCampaign());
     this.btnQuickBattle.addEventListener('click', () => this.callbacks.onQuickBattle());
     this.btnPvPBattle.addEventListener('click', () => this.callbacks.onPvPBattle?.());
+    this.btnVsAi.addEventListener('click', () => this.callbacks.onVsAi?.());
+    this.btnAgentVsAgent.addEventListener('click', () => this.callbacks.onAgentVsAgent?.());
+    this.btnWatchMatch.addEventListener('click', () => this.callbacks.onWatchMatch?.());
+    this.btnMcpInstructions.addEventListener('click', () => this.openMcpInstructionsModal());
     this.btnMapViewer?.addEventListener('click', () => this.callbacks.onOpenMapViewer?.());
     this.btnExitMapViewer?.addEventListener('click', () => this.callbacks.onExitMapViewer?.());
     this.btnAdvanceStage.addEventListener('click', () => this.callbacks.onAdvanceStage());
+  }
+
+  switchModeMenuView(view: 'main' | 'singleplayer' | 'multiplayer'): void {
+    this.menuViewMain.classList.toggle('hidden', view !== 'main');
+    this.menuViewSingleplayer.classList.toggle('hidden', view !== 'singleplayer');
+    this.menuViewMultiplayer.classList.toggle('hidden', view !== 'multiplayer');
+
+    switch (view) {
+      case 'singleplayer':
+        this.menuBadgeEl.textContent = 'MODO SINGLEPLAYER';
+        this.menuTitleEl.textContent = 'Singleplayer';
+        this.menuSubtitleEl.textContent = 'Campanha solo e Batalha Rápida';
+        break;
+      case 'multiplayer':
+        this.menuBadgeEl.textContent = 'MODO MULTIPLAYER';
+        this.menuTitleEl.textContent = 'Multiplayer';
+        this.menuSubtitleEl.textContent = 'PvP Online e batalhas com IA';
+        break;
+      case 'main':
+      default:
+        this.menuBadgeEl.textContent = 'CAMPANHA • PVP • AGENTES MCP';
+        this.menuTitleEl.textContent = 'Rune Tactics';
+        this.menuSubtitleEl.textContent = 'Escolha seu modo de jogo';
+        break;
+    }
   }
 
   showModeMenu(savedCampaign: CampaignState | null): void {
     this.hideMapViewer();
     this.campOverlay.classList.add('hidden');
     this.resultOverlay.classList.add('hidden');
+    this.switchModeMenuView('main');
     this.modeMenuOverlay.classList.remove('hidden');
 
     if (savedCampaign) {
@@ -520,10 +712,10 @@ export class HudManager {
           : savedCampaign.status === 'completed'
             ? ' (Completed)'
             : '';
-      this.continueCampaignStageEl.textContent = `Stage ${savedCampaign.currentStage}/5${stageName}${statusNote}`;
+      this.continueCampaignStageEl.textContent = `Estágio ${savedCampaign.currentStage}/5${stageName}${statusNote}`;
     } else {
       this.btnContinueCampaign.disabled = true;
-      this.continueCampaignStageEl.textContent = 'No save found';
+      this.continueCampaignStageEl.textContent = 'Nenhum progresso salvo';
     }
   }
 
@@ -672,6 +864,7 @@ export class HudManager {
     this.modeMenuOverlay.classList.add('hidden');
     this.campOverlay.classList.add('hidden');
     this.resultOverlay.classList.add('hidden');
+    this.mcpInstructionsOverlay.classList.add('hidden');
   }
 
   private renderResultButtons(
@@ -688,7 +881,7 @@ export class HudManager {
     }
   }
 
-  updateTurnTimer(secondsRemaining: number | null): void {
+  updateTurnTimer(secondsRemaining: number | null, maxSeconds = 60): void {
     if (secondsRemaining === null) {
       this.timerRowEl.classList.add('hidden');
       this.countdownBannerEl.classList.add('hidden');
@@ -697,7 +890,8 @@ export class HudManager {
     this.timerRowEl.classList.remove('hidden');
     this.countdownBannerEl.classList.remove('hidden');
     const sec = Math.max(0, Math.ceil(secondsRemaining));
-    const pct = Math.max(0, Math.min(100, (sec / 60) * 100));
+    const max = Math.max(1, maxSeconds);
+    const pct = Math.max(0, Math.min(100, (sec / max) * 100));
     const isWarn = sec <= 15 && sec > 5;
     const isCrit = sec <= 5;
 
@@ -723,11 +917,142 @@ export class HudManager {
     }, 2000);
   }
 
+  setSpectatorMode(isSpectator: boolean, agents?: { agentA: string; agentB: string }): void {
+    this.isSpectatorMode = isSpectator;
+    if (agents) {
+      this.spectatorAgents = {
+        agentA: agents.agentA || 'Agente 1',
+        agentB: agents.agentB || 'Agente 2',
+      };
+    }
+    if (isSpectator) {
+      this.spectatorBannerTextEl.textContent = `MODO OBSERVADOR • ${this.spectatorAgents.agentA.toUpperCase()} vs ${this.spectatorAgents.agentB.toUpperCase()}`;
+    }
+    if (!isSpectator) {
+      this.spectatorBannerDismissed = false;
+    }
+    if (isSpectator && !this.spectatorBannerDismissed) {
+      this.spectatorBannerEl.classList.remove('hidden');
+    } else {
+      this.spectatorBannerEl.classList.add('hidden');
+    }
+  }
+
   setPvPOpponent(info: { displayName?: string; actorType?: 'human' | 'mcp-agent' | string } | null): void {
     this.pvpOpponentInfo = info;
+    if (!info) {
+      this.lastActionText = null;
+      this.pvpLastActionEl.classList.add('hidden');
+      this.pvpAiStatusEl.classList.add('hidden');
+      this.btnMcpInstructions.classList.add('hidden');
+    }
     if (this.currentMode === 'pvp') {
       this.updateOpponentHeader();
     }
+  }
+
+  setMcpInstructionsContext(ctx: McpInstructionsContext | null): void {
+    this.mcpContext = ctx;
+    const showBtn = Boolean(ctx) && this.currentMode === 'pvp';
+    this.btnMcpInstructions.classList.toggle('hidden', !showBtn);
+  }
+
+  setMatchLastAction(events: readonly PvPGameplayEvent[], units: readonly Pick<UnitState, 'id' | 'name'>[]): void {
+    const summary = formatMatchEventSummary(events, units);
+    if (summary) {
+      this.lastActionText = summary;
+      this.pvpLastActionEl.textContent = summary;
+      this.pvpLastActionEl.classList.remove('hidden');
+    }
+  }
+
+  openMcpInstructionsModal(): void {
+    if (!this.mcpContext) return;
+    const ctx = this.mcpContext;
+    const snippet = buildAgentConfigSnippet(ctx.agentKind ?? 'claude-code', ctx.mcpUrl);
+    const pairingStatus = ctx.pairingConsumed
+      ? 'Pareado e conectado'
+      : ctx.pairingCode
+        ? `Código privado: ${ctx.pairingCode}`
+        : 'Aguardando pareamento';
+
+    this.mcpInstructionsOverlay.innerHTML = `
+      <div class="hud-modal hud-pvp-modal hud-mcp-info-modal">
+        <div class="hud-menu-badge">INSTRUÇÕES MCP • PARTIDA ATIVA</div>
+        <h2 class="hud-modal-title">Conexão do Agente IA</h2>
+        <div class="hud-wizard-single-copy-area" style="margin-bottom: var(--space-3);">
+          <button id="btn-modal-copy-prompt" class="hud-btn hud-btn-primary hud-btn-lg hud-wizard-big-copy-btn" type="button">
+            📋 Copiar Prompt para o Agente
+          </button>
+        </div>
+        <div class="hud-wizard-info-grid">
+          <div class="hud-wizard-info-item is-wide">
+            <span class="hud-wizard-info-label">URL do Servidor MCP (Streamable HTTP)</span>
+            <div class="hud-wizard-copy-row">
+              <code class="hud-wizard-code-inline">${escapeHtml(ctx.mcpUrl)}</code>
+              <button id="btn-modal-copy-mcp-url" class="hud-btn hud-btn-secondary hud-btn-sm" type="button">Copiar URL</button>
+            </div>
+          </div>
+          <div class="hud-wizard-info-item">
+            <span class="hud-wizard-info-label">Room ID</span>
+            <div class="hud-wizard-copy-row">
+              <code class="hud-wizard-code-inline">${escapeHtml(ctx.roomId)}</code>
+              <button id="btn-modal-copy-room" class="hud-btn hud-btn-secondary hud-btn-sm" type="button">Copiar</button>
+            </div>
+          </div>
+          <div class="hud-wizard-info-item">
+            <span class="hud-wizard-info-label">Status de Pareamento</span>
+            <strong class="hud-wizard-info-val">${escapeHtml(pairingStatus)}</strong>
+          </div>
+          <div class="hud-wizard-info-item is-wide">
+            <span class="hud-wizard-info-label">Manual de Regras do Jogo para IA</span>
+            <div style="font-size: var(--font-size-xs); color: var(--color-text-secondary); margin-top: 4px; line-height: 1.4;">
+              O agente pode consultar as regras e fórmulas chamando <code>get_tactical_guide()</code> ou acessando <a href="${escapeHtml(ctx.mcpUrl.replace(/\/mcp\/?$/, ''))}/agent-guide.md" target="_blank" rel="noopener" style="color: var(--color-accent-amber); text-decoration: underline;">agent-guide.md</a>.
+            </div>
+          </div>
+        </div>
+        <div class="hud-wizard-snippet-box">
+          ${
+            snippet.cliCommand
+              ? `<div class="hud-wizard-snippet-block">
+                  <div class="hud-wizard-snippet-header"><span>Comando CLI (${escapeHtml(snippet.title)})</span></div>
+                  <pre class="hud-wizard-pre"><code>${escapeHtml(snippet.cliCommand)}</code></pre>
+                </div>`
+              : ''
+          }
+          <div class="hud-wizard-snippet-block">
+            <div class="hud-wizard-snippet-header"><span>${escapeHtml(snippet.configLabel)}</span></div>
+            <pre class="hud-wizard-pre"><code>${escapeHtml(snippet.configContent)}</code></pre>
+          </div>
+        </div>
+        <div class="hud-pvp-modal-footer">
+          <button id="btn-close-mcp-instructions" class="hud-btn hud-btn-primary" type="button">Fechar</button>
+        </div>
+      </div>
+    `;
+    this.mcpInstructionsOverlay.classList.remove('hidden');
+
+    this.mcpInstructionsOverlay.querySelector('#btn-modal-copy-prompt')?.addEventListener('click', () => {
+      const prompt = buildAgentPrompt({
+        mcpUrl: ctx.mcpUrl,
+        roomId: ctx.roomId,
+        pairingCode: ctx.pairingCode,
+        pairingConsumed: ctx.pairingConsumed,
+      });
+      void navigator.clipboard?.writeText(prompt);
+      this.showFeedback('Prompt do agente copiado!');
+    });
+    this.mcpInstructionsOverlay.querySelector('#btn-modal-copy-mcp-url')?.addEventListener('click', () => {
+      void navigator.clipboard?.writeText(ctx.mcpUrl);
+      this.showFeedback('URL MCP copiada!');
+    });
+    this.mcpInstructionsOverlay.querySelector('#btn-modal-copy-room')?.addEventListener('click', () => {
+      void navigator.clipboard?.writeText(ctx.roomId);
+      this.showFeedback('Room ID copiado!');
+    });
+    this.mcpInstructionsOverlay.querySelector('#btn-close-mcp-instructions')?.addEventListener('click', () => {
+      this.mcpInstructionsOverlay.classList.add('hidden');
+    });
   }
 
   private updateOpponentHeader(): void {
@@ -738,7 +1063,7 @@ export class HudManager {
       : 'Opponent';
 
     if (isMcp) {
-      this.enemyTitleEl.innerHTML = `${baseName}${mcpBadge}`;
+      this.enemyTitleEl.innerHTML = `Adversário: ${baseName}${mcpBadge}`;
     } else {
       this.enemyTitleEl.textContent = baseName;
     }
@@ -782,45 +1107,100 @@ export class HudManager {
     }
 
     if (state.mode === 'pvp') {
-      if (state.phase === 'player') {
-        this.phaseBadge.textContent = 'Your Turn';
-      } else if (state.phase === 'enemy') {
-        this.phaseBadge.textContent = 'Opponent Turn';
-      } else if (state.phase === 'victory') {
-        this.phaseBadge.textContent = 'Victory!';
+      if (this.isSpectatorMode) {
+        const activeUnit = state.units.find((u) => u.id === state.activeUnitId);
+        if (state.phase === 'victory') {
+          this.phaseBadge.textContent = `Vitória: ${this.spectatorAgents.agentA}!`;
+          this.phaseBadge.className = 'hud-phase-badge hud-phase--victory';
+        } else if (state.phase === 'defeat') {
+          this.phaseBadge.textContent = `Vitória: ${this.spectatorAgents.agentB}!`;
+          this.phaseBadge.className = 'hud-phase-badge hud-phase--defeat';
+        } else if (activeUnit?.team === 'player') {
+          this.phaseBadge.textContent = `Turno: ${this.spectatorAgents.agentA} (Azul)`;
+          this.phaseBadge.className = 'hud-phase-badge hud-phase--player';
+        } else if (activeUnit?.team === 'enemy') {
+          this.phaseBadge.textContent = `Turno: ${this.spectatorAgents.agentB} (Vermelho)`;
+          this.phaseBadge.className = 'hud-phase-badge hud-phase--enemy';
+        } else {
+          this.phaseBadge.textContent = 'Modo Observador';
+          this.phaseBadge.className = 'hud-phase-badge hud-phase--player';
+        }
+
+        this.alliesTitleEl.textContent = `Equipe Azul (${this.spectatorAgents.agentA})`;
+        this.enemyTitleEl.textContent = `Equipe Vermelha (${this.spectatorAgents.agentB})`;
+        this.resetBtn.classList.add('hidden');
       } else {
-        this.phaseBadge.textContent = 'Defeat!';
+        this.resetBtn.classList.remove('hidden');
+        this.alliesTitleEl.textContent = 'Allies';
+        if (state.phase === 'player') {
+          this.phaseBadge.textContent = 'Your Turn';
+        } else if (state.phase === 'enemy') {
+          this.phaseBadge.textContent = 'Opponent Turn';
+        } else if (state.phase === 'victory') {
+          this.phaseBadge.textContent = 'Victory!';
+        } else {
+          this.phaseBadge.textContent = 'Defeat!';
+        }
+        this.phaseBadge.className = `hud-phase-badge hud-phase--${state.phase}`;
+        this.updateOpponentHeader();
+        this.resetBtn.textContent = 'Forfeit';
+        this.resetBtn.title = 'Forfeit match';
+        this.resetBtn.classList.add('is-forfeit');
       }
-      this.updateOpponentHeader();
-      this.resetBtn.textContent = 'Forfeit';
-      this.resetBtn.title = 'Forfeit match';
-      this.resetBtn.classList.add('is-forfeit');
 
       if (state.pvp && !state.pvp.opponentConnected) {
         this.setPvPPause(true);
       } else {
         this.setPvPPause(false);
       }
+
+      const isMcpOpp = this.pvpOpponentInfo?.actorType === 'mcp-agent';
+      if (isMcpOpp) {
+        const connected = state.pvp?.opponentConnected ?? true;
+        const turnStateText = !connected
+          ? 'Desconectado'
+          : state.phase === 'enemy'
+            ? 'Conectado • Turno do agente'
+            : state.phase === 'player'
+              ? 'Conectado • Aguardando turno'
+              : 'Conectado';
+        this.pvpAiStatusEl.textContent = turnStateText;
+        this.pvpAiStatusEl.className = `hud-pvp-ai-status ${connected ? 'is-connected' : 'is-disconnected'}`;
+        this.pvpAiStatusEl.classList.remove('hidden');
+        this.pvpLastActionEl.classList.toggle('hidden', !this.lastActionText);
+      } else {
+        this.pvpAiStatusEl.classList.add('hidden');
+        this.pvpLastActionEl.classList.add('hidden');
+      }
+      this.btnMcpInstructions.classList.toggle('hidden', !this.mcpContext);
     } else {
+      this.alliesTitleEl.textContent = 'Allies';
       this.phaseBadge.textContent = PHASE_LABELS[state.phase];
+      this.phaseBadge.className = `hud-phase-badge hud-phase--${state.phase}`;
       this.enemyTitleEl.textContent = 'Enemies';
       this.resetBtn.textContent = 'Restart';
       this.resetBtn.title = 'Restart battle';
       this.resetBtn.classList.remove('is-forfeit');
       this.setPvPPause(false);
+      this.pvpAiStatusEl.classList.add('hidden');
+      this.pvpLastActionEl.classList.add('hidden');
+      this.btnMcpInstructions.classList.add('hidden');
     }
 
-    this.phaseBadge.className = `hud-phase-badge hud-phase--${state.phase}`;
     this.roundValue.textContent = String(state.round);
 
-    this.controlsStatusEl.classList.toggle('hidden', !isEnemyPhase);
-    this.controlsStatusEl.textContent = isEnemyPhase
-      ? state.mode === 'pvp'
-        ? 'Opponent turn'
-        : 'Enemy turn'
-      : isAnimating
-        ? 'Executing action...'
-        : '';
+    this.controlsStatusEl.classList.toggle('hidden', !isEnemyPhase && !this.isSpectatorMode);
+    this.controlsStatusEl.textContent = this.isSpectatorMode
+      ? state.phase === 'victory' || state.phase === 'defeat'
+        ? 'Duelo finalizado'
+        : 'Modo Observador — Agentes em combate'
+      : isEnemyPhase
+        ? state.mode === 'pvp'
+          ? 'Opponent turn'
+          : 'Enemy turn'
+        : isAnimating
+          ? 'Executing action...'
+          : '';
 
     this.renderTurnOrder(state);
 
@@ -916,23 +1296,39 @@ export class HudManager {
       const isVictory = state.phase === 'victory';
       if (state.mode === 'pvp') {
         this.resultOverlay.classList.remove('hidden');
-        this.resultTitle.textContent = isVictory ? 'Victory!' : 'Defeat!';
-        this.resultTitle.className = `hud-modal-title ${isVictory ? 'is-victory' : 'is-defeat'}`;
-        this.resultSubtitle.textContent = isVictory
-          ? 'You defeated your opponent!'
-          : 'Your opponent won the match.';
-        this.renderResultButtons([
-          {
-            label: 'Rematch',
-            primary: true,
-            onClick: () => this.callbacks.onRequestRematch?.(),
-          },
-          {
-            label: 'Back to Menu',
-            primary: false,
-            onClick: () => this.callbacks.onOpenMenu(),
-          },
-        ]);
+        if (this.isSpectatorMode) {
+          const isTeamAWinner = state.winner === 'player';
+          const winnerName = isTeamAWinner ? this.spectatorAgents.agentA : this.spectatorAgents.agentB;
+          const winnerColor = isTeamAWinner ? 'Azul' : 'Vermelho';
+          this.resultTitle.textContent = `Vitória: ${winnerName}!`;
+          this.resultTitle.className = 'hud-modal-title is-victory';
+          this.resultSubtitle.textContent = `A equipe ${winnerColor} venceu o duelo na rodada ${state.round}.`;
+          this.renderResultButtons([
+            {
+              label: 'Voltar ao Menu',
+              primary: true,
+              onClick: () => this.callbacks.onOpenMenu(),
+            },
+          ]);
+        } else {
+          this.resultTitle.textContent = isVictory ? 'Victory!' : 'Defeat!';
+          this.resultTitle.className = `hud-modal-title ${isVictory ? 'is-victory' : 'is-defeat'}`;
+          this.resultSubtitle.textContent = isVictory
+            ? 'You defeated your opponent!'
+            : 'Your opponent won the match.';
+          this.renderResultButtons([
+            {
+              label: 'Rematch',
+              primary: true,
+              onClick: () => this.callbacks.onRequestRematch?.(),
+            },
+            {
+              label: 'Back to Menu',
+              primary: false,
+              onClick: () => this.callbacks.onOpenMenu(),
+            },
+          ]);
+        }
       } else if (state.mode === 'campaign') {
         if (!isVictory) {
           this.resultOverlay.classList.remove('hidden');

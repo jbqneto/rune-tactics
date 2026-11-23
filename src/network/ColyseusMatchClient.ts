@@ -7,6 +7,7 @@ import type {
   PlayerSeat,
   PvPHeroClass,
   PvPGameplayEvent,
+  PvPMatchMode,
   PvPRoomPhase,
 } from '../shared/pvpTypes';
 
@@ -24,14 +25,25 @@ export interface SessionData {
 export interface RoomMetaResponse {
   roomId: string;
   inviteCode: string;
+  mode?: PvPMatchMode;
+  pairingCode?: string;
+  pairingCodeA?: string;
+  pairingCodeB?: string;
+  pairingExpiresAt?: number;
   phase?: PvPRoomPhase;
   playersCount?: number;
 }
 
+export interface RegeneratePairingResponse {
+  inviteCode: string;
+  pairingCode: string;
+  pairingExpiresAt: number;
+}
+
 export interface MatchInitPayload {
-  mySeat: PlayerSeat;
+  mySeat: PlayerSeat | 'spectator';
   state: ObservableMatchState;
-  legalActions: LegalActionsSnapshot;
+  legalActions: LegalActionsSnapshot | null;
 }
 
 export interface MatchEventsPayload {
@@ -48,10 +60,16 @@ export interface LobbySeatPayload {
   rematchRequested: boolean;
   displayName: string;
   actorType?: 'human' | 'mcp-agent' | string;
+  reservedActorType?: 'human' | 'mcp-agent' | string;
 }
 
 export interface LobbyStatePayload {
   phase: PvPRoomPhase;
+  mode?: PvPMatchMode;
+  pairingExpiresAt?: number | null;
+  pairingConsumed?: boolean;
+  pairingConsumedA?: boolean;
+  pairingConsumedB?: boolean;
   seats: {
     A: LobbySeatPayload;
     B: LobbySeatPayload;
@@ -72,6 +90,74 @@ export function describeSessionError(status: number, detail: string): string {
     return `The PvP server is unavailable right now (error ${status}). Try again in a moment.`;
   }
   return `Failed to acquire PvP session (${status}): ${detail}`;
+}
+
+function extractErrorDetail(rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = JSON.parse(trimmed) as { error?: unknown; message?: unknown };
+    if (typeof parsed.error === 'string') return parsed.error;
+    if (typeof parsed.message === 'string') return parsed.message;
+  } catch {
+    // Plain text error
+  }
+  return trimmed;
+}
+
+/** Maps HTTP or Colyseus errors into clear, human-readable PT-BR messages. */
+export function describePvPError(statusOrCode: number | string, rawDetail = ''): string {
+  const detail = extractErrorDetail(rawDetail);
+  const normalized = detail.toLowerCase();
+
+  if (normalized.includes('pairing') && (normalized.includes('expired') || normalized.includes('expirado'))) {
+    return 'Código de pareamento expirado. Gere um novo código antes de conectar o agente.';
+  }
+  if (normalized.includes('pairing') || normalized.includes('pareamento')) {
+    return 'Código de pareamento inválido ou já utilizado.';
+  }
+  if (statusOrCode === 410 || normalized.includes('expired') || normalized.includes('expirada')) {
+    return 'Esta sala expirou. Crie uma nova partida para continuar.';
+  }
+  if (statusOrCode === 404 || normalized.includes('room not found') || normalized.includes('not found')) {
+    return 'Sala não encontrada. Verifique o código da sala (RT-XXXXXXXX) e tente novamente.';
+  }
+  if (
+    statusOrCode === 409 ||
+    normalized.includes('full') ||
+    normalized.includes('reserved') ||
+    normalized.includes('cheia') ||
+    normalized.includes('reservada')
+  ) {
+    return 'A sala já está cheia ou reservada para outro tipo de participante.';
+  }
+  if (
+    statusOrCode === 429 ||
+    normalized.includes('limit') ||
+    normalized.includes('max rooms') ||
+    normalized.includes('too many')
+  ) {
+    return 'Limite de salas atingido no servidor. Aguarde alguns instantes e tente novamente.';
+  }
+  if (statusOrCode === 401 || normalized.includes('unauthorized') || normalized.includes('session token')) {
+    return 'Sua sessão expirou. Recarregue ou tente novamente para renovar a conexão.';
+  }
+  if (statusOrCode === 403) {
+    return 'Acesso negado pelo servidor PvP. Verifique a origem da página ou a reserva da sala.';
+  }
+  if (
+    typeof statusOrCode === 'number' && statusOrCode >= 500 ||
+    normalized.includes('failed to fetch') ||
+    normalized.includes('networkerror') ||
+    normalized.includes('econnrefused') ||
+    normalized.includes('unavailable')
+  ) {
+    return 'Servidor PvP indisponível no momento. Verifique se o servidor está online e tente novamente.';
+  }
+
+  return detail
+    ? `Erro na operação PvP (${statusOrCode}): ${detail}`
+    : `Erro na operação PvP (${statusOrCode}).`;
 }
 
 export function resolveServerUrl(): string {
@@ -103,6 +189,10 @@ export function toHttpUrl(url: string): string {
     return 'https://' + normalized.slice(6);
   }
   return normalized;
+}
+
+export function getMcpServerUrl(serverUrl: string = resolveServerUrl()): string {
+  return `${toHttpUrl(serverUrl)}/mcp`;
 }
 
 type Listener<T> = (data: T) => void;
@@ -216,20 +306,25 @@ export class ColyseusMatchClient {
     return sessionData;
   }
 
-  async createRoom(sessionToken: string): Promise<RoomMetaResponse> {
+  async createRoom(sessionToken: string, mode: PvPMatchMode = 'HUMAN_VS_HUMAN'): Promise<RoomMetaResponse> {
     const httpUrl = toHttpUrl(this.serverUrl);
-    const response = await fetch(`${httpUrl}/api/pvp/rooms`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${sessionToken}`,
-      },
-      body: JSON.stringify({ sessionToken }),
-    });
+    let response: Response;
+    try {
+      response = await fetch(`${httpUrl}/api/pvp/rooms`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({ sessionToken, mode }),
+      });
+    } catch (err) {
+      throw new Error(describePvPError(503, err instanceof Error ? err.message : 'Failed to fetch'));
+    }
 
     if (!response.ok) {
       const errText = await response.text().catch(() => '');
-      throw new Error(`Failed to create PvP room (${response.status}): ${errText}`);
+      throw new Error(describePvPError(response.status, errText));
     }
 
     return (await response.json()) as RoomMetaResponse;
@@ -238,29 +333,89 @@ export class ColyseusMatchClient {
   async lookupRoom(inviteCode: string, sessionToken: string): Promise<RoomMetaResponse> {
     const httpUrl = toHttpUrl(this.serverUrl);
     const normalized = inviteCode.trim().toUpperCase();
-    const response = await fetch(`${httpUrl}/api/pvp/rooms/${encodeURIComponent(normalized)}`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${sessionToken}`,
-      },
-    });
+    let response: Response;
+    try {
+      response = await fetch(`${httpUrl}/api/pvp/rooms/${encodeURIComponent(normalized)}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${sessionToken}`,
+        },
+      });
+    } catch (err) {
+      throw new Error(describePvPError(503, err instanceof Error ? err.message : 'Failed to fetch'));
+    }
 
     if (!response.ok) {
       const errText = await response.text().catch(() => '');
-      throw new Error(`Failed to find PvP room with code ${normalized} (${response.status}): ${errText}`);
+      throw new Error(describePvPError(response.status, errText));
     }
 
     return (await response.json()) as RoomMetaResponse;
   }
 
-  async joinRoom(roomId: string, sessionToken: string, inviteCode?: string): Promise<Room<any>> {
-    const room = await this.colyseusClient.joinById(roomId, {
-      sessionToken,
-      inviteCode: inviteCode?.trim().toUpperCase(),
-    });
+  async regeneratePairingCode(
+    inviteCode: string,
+    sessionToken: string,
+    targetSeat?: 'A' | 'B'
+  ): Promise<RegeneratePairingResponse> {
+    const httpUrl = toHttpUrl(this.serverUrl);
+    const normalized = inviteCode.trim().toUpperCase();
+    let response: Response;
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sessionToken}`,
+      };
+      const reqInit: RequestInit = {
+        method: 'POST',
+        headers,
+      };
+      if (targetSeat !== undefined) {
+        reqInit.body = JSON.stringify({ targetSeat });
+      }
+      response = await fetch(`${httpUrl}/api/pvp/rooms/${encodeURIComponent(normalized)}/pairing/regenerate`, reqInit);
+    } catch (err) {
+      throw new Error(describePvPError(503, err instanceof Error ? err.message : 'Failed to fetch'));
+    }
 
-    this.bindRoom(room);
-    return room;
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      throw new Error(describePvPError(response.status, errText));
+    }
+
+    return (await response.json()) as RegeneratePairingResponse;
+  }
+
+  async checkServerHealth(): Promise<boolean> {
+    const httpUrl = toHttpUrl(this.serverUrl);
+    try {
+      const response = await fetch(`${httpUrl}/healthz`, { method: 'GET' });
+      return response.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async joinRoom(
+    roomId: string,
+    sessionToken: string,
+    inviteCode?: string,
+    spectate = false
+  ): Promise<Room<any>> {
+    try {
+      const room = await this.colyseusClient.joinById(roomId, {
+        sessionToken,
+        inviteCode: inviteCode?.trim().toUpperCase(),
+        spectate,
+      });
+
+      this.bindRoom(room);
+      return room;
+    } catch (err) {
+      const code = (err as { code?: number })?.code ?? 'JOIN_ERROR';
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(describePvPError(code, msg));
+    }
   }
 
   async reconnect(reconnectionToken?: string): Promise<Room<any>> {
@@ -351,15 +506,20 @@ export class ColyseusMatchClient {
       if (data && data.seats) {
         const normalized: LobbyStatePayload = {
           phase: data.phase,
+          mode: data.mode,
+          pairingExpiresAt: data.pairingExpiresAt ?? null,
+          pairingConsumed: data.pairingConsumed,
           startingTeam: data.startingTeam,
           seats: {
             A: {
               ...data.seats.A,
               actorType: parseActorType(data.seats.A?.actorType),
+              reservedActorType: data.seats.A?.reservedActorType,
             },
             B: {
               ...data.seats.B,
               actorType: parseActorType(data.seats.B?.actorType),
+              reservedActorType: data.seats.B?.reservedActorType,
             },
           },
         };
@@ -372,6 +532,12 @@ export class ColyseusMatchClient {
     if (!this.room || !this.room.state || !this.room.state.seats) return 'human';
     const seatObj = this.room.state.seats[seat] ?? this.room.state.seats.get?.(seat);
     return parseActorType(seatObj?.actorType);
+  }
+
+  getSeatDisplayName(seat: PlayerSeat): string {
+    if (!this.room || !this.room.state || !this.room.state.seats) return '';
+    const seatObj = this.room.state.seats[seat] ?? this.room.state.seats.get?.(seat);
+    return seatObj?.displayName ?? '';
   }
 
   sendCommand(envelope: CommandEnvelope): void {

@@ -1,0 +1,31 @@
+services:
+  rune-tactics:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    expose:
+      - "2567"
+    environment:
+      NODE_ENV: production
+      PORT: ${PORT:-2567}
+      PVP_SESSION_SECRET: ${PVP_SESSION_SECRET}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
+      PVP_MAX_ROOMS: ${PVP_MAX_ROOMS:-}
+      PVP_EMPTY_ROOM_TTL_MS: ${PVP_EMPTY_ROOM_TTL_MS:-}
+      MCP_MAX_SESSIONS: ${MCP_MAX_SESSIONS:-}
+      MCP_IDLE_TTL_MS: ${MCP_IDLE_TTL_MS:-}
+      PVP_AGENT_TURN_DURATION_MS: ${PVP_AGENT_TURN_DURATION_MS:-}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:'+(process.env.PORT||2567)+'/healthz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

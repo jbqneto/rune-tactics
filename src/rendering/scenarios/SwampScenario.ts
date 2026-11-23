@@ -184,6 +184,7 @@ function createSwampMaterials(
         metalness: 0.18,
         transparent: true,
         opacity: 0.84,
+        depthWrite: false,
       })
     ),
     waterTex,
@@ -899,6 +900,7 @@ function buildOuterSwampDepth(
   );
   bed.rotation.x = -Math.PI / 2;
   bed.position.y = -0.15;
+  bed.renderOrder = 0;
   bed.receiveShadow = true;
   tracker.markNoRaycast(bed);
   group.add(bed);
@@ -909,6 +911,7 @@ function buildOuterSwampDepth(
   );
   waterSurface.rotation.x = -Math.PI / 2;
   waterSurface.position.y = -0.045;
+  waterSurface.renderOrder = 0;
   waterSurface.receiveShadow = true;
   tracker.markNoRaycast(waterSurface);
   group.add(waterSurface);

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { Client as ColyseusClient } from '@colyseus/sdk';
 import { createGameServer } from '../src/index.js';
 import { MatchService } from '../../src/game/pvp/MatchService.js';
@@ -41,6 +42,10 @@ describe('Rune Tactics MCP adapter', () => {
       const replay = json<any>(await mcp.client.callTool({ name: 'submit_action', arguments: payload }));
       expect(first).toMatchObject({ ok: true, revision: 1 }); expect(replay.idempotentReplay).toBe(true);
       expect(json<any>(await mcp.client.callTool({ name: 'submit_action', arguments: { ...payload, command: { type: 'Defend', unitId: state.activeUnitId } } }))).toMatchObject({ ok: false, code: 'COMMAND_CONFLICT' });
+
+      const guideRes = await mcp.client.callTool({ name: 'get_tactical_guide', arguments: {} }) as any;
+      const guideText = guideRes.content[0]?.text as string;
+      expect(guideText).toContain('Manual de Regras do Jogo');
     } finally { await mcp.close(); }
   });
 
@@ -125,6 +130,139 @@ describe('Rune Tactics MCP adapter', () => {
     } finally {
       await human.leave();
       await mcp.close();
+    }
+  }, 20000);
+
+  it('supports Streamable HTTP /mcp with pairingCode, select_classes, set_ready, submit_action, SSRF block, and session limits', async () => {
+    const prevMaxSessions = process.env.MCP_MAX_SESSIONS;
+    process.env.MCP_MAX_SESSIONS = '1';
+    try {
+      const tokens = new SessionTokenService('streamable-http-mcp-secret');
+      const app = createGameServer({ tokens });
+      apps.push(app);
+      await app.server.listen(0, '127.0.0.1');
+      const address = app.server.transport.server?.address() as AddressInfo;
+      const http = `http://127.0.0.1:${address.port}`;
+      const ws = `ws://127.0.0.1:${address.port}`;
+
+      // Missing session ID on non-init POST/GET returns 400; unknown session ID returns 404
+      expect((await fetch(`${http}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      })).status).toBe(400);
+      expect((await fetch(`${http}/mcp`, { method: 'GET' })).status).toBe(400);
+      expect((await fetch(`${http}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'mcp-session-id': 'missing-id' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      })).status).toBe(404);
+
+      const humanSession = await (await fetch(`${http}/api/pvp/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ displayName: 'Human Host' }),
+      })).json() as { sessionToken: string };
+      const created = await (await fetch(`${http}/api/pvp/rooms`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionToken: humanSession.sessionToken, mode: 'HUMAN_VS_AGENT' }),
+      })).json() as { roomId: string; inviteCode: string; pairingCode: string };
+
+      const human = await new ColyseusClient(ws).joinById(created.roomId, {
+        sessionToken: humanSession.sessionToken,
+        inviteCode: created.inviteCode,
+      }, PvPRoomState);
+      human.onMessage('*', () => {});
+
+      const client1 = new McpClient({ name: 'remote-agent', version: '1.0' });
+      const transport1 = new StreamableHTTPClientTransport(new URL(`${http}/mcp`));
+      await client1.connect(transport1);
+
+      const health = await (await fetch(`${http}/healthz`)).json() as { ok: boolean; activeRooms: number; mcpSessions: number };
+      expect(health).toMatchObject({ ok: true, activeRooms: 1, mcpSessions: 1 });
+
+      // Session limit (MCP_MAX_SESSIONS = 1) rejects second initialization with 429
+      const overLimit = await fetch(`${http}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'second', version: '1.0' } },
+        }),
+      });
+      expect(overLimit.status).toBe(429);
+
+      // SSRF rejection when allowCustomServerUrl is false
+      const ssrfResult = await client1.callTool({
+        name: 'join_pvp_room',
+        arguments: { serverUrl: 'http://169.254.169.254', roomId: created.inviteCode, pairingCode: created.pairingCode },
+      });
+      expect(ssrfResult.isError).toBe(true);
+
+      // Join with pairingCode and autoReady: false
+      const joined = json<any>(await client1.callTool({
+        name: 'join_pvp_room',
+        arguments: { roomId: created.inviteCode, pairingCode: created.pairingCode, autoReady: false, displayName: 'Remote Agent' },
+      }));
+      expect(joined.inviteCode).toBe(created.inviteCode);
+      expect(joined.seat).toBe('B');
+
+      await until(() => human.state.roomPhase === 'CHARACTER_SELECTION' ? true : null, 'character selection');
+
+      // Explicit select_classes and set_ready
+      const sel = json<any>(await client1.callTool({
+        name: 'select_classes',
+        arguments: { matchId: created.inviteCode, classes: ['knight', 'archer', 'cleric'] },
+      }));
+      expect(sel.ok).toBe(true);
+      human.send('selectClasses', ['knight', 'archer', 'mage']);
+      await until(() => human.state.roomPhase === 'WAITING_FOR_READY' ? true : null, 'waiting for ready');
+
+      const initPromise = new Promise<any>((resolve) => human.onMessage('matchInit', resolve));
+      human.send('setReady', true);
+      const rdy = json<any>(await client1.callTool({
+        name: 'set_ready',
+        arguments: { matchId: created.inviteCode, ready: true },
+      }));
+      expect(rdy.ok).toBe(true);
+      const matchInit = await initPromise;
+      const matchId = matchInit.state.matchId as string;
+
+      // Advance human's first turn if Seat A starts
+      if (matchInit.state.activeSeat === 'A') {
+        const resPromise = new Promise<any>((resolve) => human.onMessage('commandResult', resolve));
+        human.send('command', {
+          matchId,
+          commandId: 'human-turn-1',
+          expectedRevision: matchInit.state.revision,
+          issuedAtMs: Date.now(),
+          command: { type: 'EndTurn', unitId: matchInit.state.activeUnitId },
+        });
+        expect((await resPromise).ok).toBe(true);
+      }
+
+      const turn = json<any>(await client1.callTool({ name: 'wait_for_turn', arguments: { matchId: created.inviteCode, timeoutMs: 5000 } }));
+      expect(turn.isYourTurn).toBe(true);
+      const submitted = json<any>(await client1.callTool({
+        name: 'submit_action',
+        arguments: {
+          matchId: created.inviteCode,
+          commandId: 'agent-turn-1',
+          expectedRevision: turn.state.revision,
+          command: turn.legalActions.endTurnCommand,
+        },
+      }));
+      expect(submitted.ok).toBe(true);
+
+      await transport1.terminateSession();
+      await client1.close();
+      await human.leave();
+    } finally {
+      if (prevMaxSessions === undefined) delete process.env.MCP_MAX_SESSIONS;
+      else process.env.MCP_MAX_SESSIONS = prevMaxSessions;
     }
   }, 20000);
 });

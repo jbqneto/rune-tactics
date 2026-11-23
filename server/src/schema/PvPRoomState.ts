@@ -1,7 +1,7 @@
 import { schema, t, type SchemaType } from '@colyseus/schema';
 
 export const SeatSchema = schema({
-  seat: t.string(), displayName: t.string(), actorType: t.string(), connected: t.boolean(), ready: t.boolean(), rematchRequested: t.boolean(),
+  seat: t.string(), displayName: t.string(), actorType: t.string(), reservedActorType: t.string(), connected: t.boolean(), ready: t.boolean(), rematchRequested: t.boolean(),
   selectedClasses: t.array('string'), reconnectDeadlineMs: t.float64(),
 }, 'SeatSchema');
 export type SeatSchema = SchemaType<typeof SeatSchema>;
@@ -14,7 +14,7 @@ export type PvPUnitSchema = SchemaType<typeof PvPUnitSchema>;
 
 export const PvPRoomState = schema({
   // Stable lobby and map identity. Terrain remains client/server config keyed by mapId.
-  roomPhase: t.string(), inviteCode: t.string(), matchId: t.string(), matchIndex: t.uint16(), mapId: t.string(), seed: t.uint32(), startingTeam: t.string(),
+  roomPhase: t.string(), inviteCode: t.string(), mode: t.string(), pairingExpiresAt: t.float64(), pairingConsumed: t.boolean(), pairingConsumedA: t.boolean(), pairingConsumedB: t.boolean(), matchId: t.string(), matchIndex: t.uint16(), mapId: t.string(), seed: t.uint32(), startingTeam: t.string(),
   seats: t.map(SeatSchema),
   // Dynamic tactical state.
   revision: t.uint32(), round: t.uint16(), turnIndex: t.uint8(), activeTeam: t.string(), activeUnitId: t.string(), canUndoMove: t.boolean(),

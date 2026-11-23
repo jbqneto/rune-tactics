@@ -885,10 +885,12 @@ export class BoardRenderer {
         metalness: 0.1,
         transparent: true,
         opacity: 0.78,
+        depthWrite: false,
       });
       const waterPlane = new THREE.Mesh(new THREE.PlaneGeometry(0.96, 0.96), waterMat);
       waterPlane.rotation.x = -Math.PI / 2;
       waterPlane.position.y = -0.035;
+      waterPlane.renderOrder = 0;
       waterPlane.receiveShadow = true;
       waterPlane.userData = { gridCoord: obs.pos, obstacleKind: 'water' };
       group.add(waterPlane);

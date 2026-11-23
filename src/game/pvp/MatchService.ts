@@ -1,19 +1,19 @@
-import { MAPS, PVP_DEFAULT_MAP_ID, PVP_TURN_DURATION_MS } from '../../config/gameConfig';
+import { MAPS, PVP_AGENT_TURN_DURATION_MS, PVP_DEFAULT_MAP_ID, PVP_TURN_DURATION_MS } from '../../config/gameConfig';
 import type { GameEvent, UnitState } from '../../shared/types';
 import { seatToTeam, teamToSeat } from '../../shared/pvpTypes';
-import type { ActorContext, ActorType, CommandEnvelope, CommandErrorCode, CommandResult, GameCommand, LegalActionsSnapshot, MatchFinishReason, ObservableMatchState, PlayerSeat, PvPGameplayEvent, PvPHeroClass, PvPTeam, PvPUnitState } from '../../shared/pvpTypes';
+import type { ActorContext, ActorType, CommandEnvelope, CommandErrorCode, CommandResult, GameCommand, LegalActionsSnapshot, MatchFinishReason, ObservableMatchState, PlayerSeat, PvPGameplayEvent, PvPHeroClass, PvPMatchMode, PvPTeam, PvPUnitState } from '../../shared/pvpTypes';
 import { PvPMatchEngine } from './PvPMatchEngine';
 
 export type ClockFn = () => number;
 export interface CreateMatchInput {
-  matchId: string; seed: number; mapId?: string; startingTeam?: PvPTeam;
+  matchId: string; seed: number; mapId?: string; startingTeam?: PvPTeam; mode?: PvPMatchMode; turnDurationMs?: number;
   seatA: { actorId: string; displayName: string; classes: [PvPHeroClass, PvPHeroClass, PvPHeroClass]; actorType?: ActorType };
   seatB: { actorId: string; displayName: string; classes: [PvPHeroClass, PvPHeroClass, PvPHeroClass]; actorType?: ActorType };
 }
 interface SeatRecord { actorId: string; displayName: string; classes: [string, string, string]; connected: boolean; ready: boolean; rematchRequested: boolean; actorType: ActorType }
 interface CachedCommand { fingerprint: string; result: Extract<CommandResult, { ok: true }> }
 interface MatchRecord {
-  engine: PvPMatchEngine; revision: number; phase: ObservableMatchState['phase']; seats: Record<PlayerSeat, SeatRecord>;
+  engine: PvPMatchEngine; revision: number; phase: ObservableMatchState['phase']; mode: PvPMatchMode; turnDurationMs: number; seats: Record<PlayerSeat, SeatRecord>;
   turnDeadlineMs: number | null; pausedRemainingTurnMs: number | null; winnerTeam: PvPTeam | null; finishReason: MatchFinishReason | null;
   cache: Map<string, CachedCommand>;
 }
@@ -28,13 +28,15 @@ export class MatchService {
     const mapId = input.mapId ?? PVP_DEFAULT_MAP_ID;
     if (!MAPS.some((map) => map.id === mapId)) throw new Error(`Unknown PvP map: ${mapId}`);
     const engine = new PvPMatchEngine({ matchId: input.matchId, seed: input.seed, mapId, startingTeam: input.startingTeam, teamA: input.seatA.classes, teamB: input.seatB.classes });
+    const mode: PvPMatchMode = input.mode ?? 'HUMAN_VS_HUMAN';
+    const turnDurationMs = input.turnDurationMs ?? (mode === 'HUMAN_VS_AGENT' ? PVP_AGENT_TURN_DURATION_MS : PVP_TURN_DURATION_MS);
     const record: MatchRecord = {
-      engine, revision: 0, phase: 'IN_PROGRESS',
+      engine, revision: 0, phase: 'IN_PROGRESS', mode, turnDurationMs,
       seats: {
         A: { actorId: input.seatA.actorId, displayName: input.seatA.displayName, classes: [...input.seatA.classes], connected: true, ready: true, rematchRequested: false, actorType: input.seatA.actorType ?? 'human' },
         B: { actorId: input.seatB.actorId, displayName: input.seatB.displayName, classes: [...input.seatB.classes], connected: true, ready: true, rematchRequested: false, actorType: input.seatB.actorType ?? 'human' },
       },
-      turnDeadlineMs: this.clock() + PVP_TURN_DURATION_MS, pausedRemainingTurnMs: null, winnerTeam: null, finishReason: null, cache: new Map(),
+      turnDeadlineMs: this.clock() + turnDurationMs, pausedRemainingTurnMs: null, winnerTeam: null, finishReason: null, cache: new Map(),
     };
     this.matches.set(input.matchId, record);
     return this.project(input.matchId, record);
@@ -96,7 +98,7 @@ export class MatchService {
       record.finishReason = 'elimination';
       record.turnDeadlineMs = null;
     } else if (after.activeUnitId !== before.activeUnitId) {
-      record.turnDeadlineMs = this.clock() + PVP_TURN_DURATION_MS;
+      record.turnDeadlineMs = this.clock() + record.turnDurationMs;
     }
     const state = this.project(matchId, record);
     const result: Extract<CommandResult, { ok: true }> = { ok: true, commandId: envelope.commandId, matchId, revision: record.revision, idempotentReplay: false, events, state };
@@ -145,7 +147,7 @@ export class MatchService {
     record.revision += 1;
     if (after.winner) {
       record.phase = 'FINISHED'; record.winnerTeam = after.winner === 'player' ? 'teamA' : 'teamB'; record.finishReason = 'elimination'; record.turnDeadlineMs = null;
-    } else record.turnDeadlineMs = this.clock() + PVP_TURN_DURATION_MS;
+    } else record.turnDeadlineMs = this.clock() + record.turnDurationMs;
     const envelope: CommandEnvelope = { commandId: `timeout-${record.revision}`, matchId, expectedRevision: record.revision - 1, issuedAtMs: nowMs, command: { type: 'EndTurn', unitId } };
     return { ok: true, commandId: envelope.commandId, matchId, revision: record.revision, idempotentReplay: false, events, state: this.project(matchId, record) };
   }
@@ -191,7 +193,7 @@ export class MatchService {
     const seatInfo: ObservableMatchState['seats'] = { A: this.projectSeat('A', record.seats.A), B: this.projectSeat('B', record.seats.B) };
     const units: PvPUnitState[] = state.units.map((unit) => ({ ...clone(unit), type: unit.type as PvPUnitState['type'], team: teamOf(unit), seat: teamToSeat(teamOf(unit)), slot: Number(unit.id.slice(1)) - 1 as 0 | 1 | 2 }));
     const map = MAPS.find((entry) => entry.id === state.mapId)!;
-    return { matchId, revision: record.revision, phase: record.phase, mapId: state.mapId, mapName: state.mapName, seed: state.seed, gridSize: state.gridSize, obstacles: clone(state.obstacles), obstacleDefs: clone(state.obstacleDefs), bridgeCells: clone(map.bridgeCells ?? []), seats: seatInfo, units, turnOrder: [...state.turnOrder], turnIndex: state.turnIndex, round: state.round, activeTeam: active ? teamOf(active) : null, activeSeat: active ? teamToSeat(teamOf(active)) : null, activeUnitId: state.activeUnitId, canUndoMove: state.canUndoMove, pendingAttacks: clone(state.pendingAttacks), turnDeadlineMs: record.turnDeadlineMs, pausedRemainingTurnMs: record.pausedRemainingTurnMs, winnerTeam, winnerSeat: winnerTeam ? teamToSeat(winnerTeam) : null, finishReason: record.finishReason };
+    return { matchId, revision: record.revision, phase: record.phase, mode: record.mode, turnDurationMs: record.turnDurationMs, mapId: state.mapId, mapName: state.mapName, seed: state.seed, gridSize: state.gridSize, obstacles: clone(state.obstacles), obstacleDefs: clone(state.obstacleDefs), bridgeCells: clone(map.bridgeCells ?? []), seats: seatInfo, units, turnOrder: [...state.turnOrder], turnIndex: state.turnIndex, round: state.round, activeTeam: active ? teamOf(active) : null, activeSeat: active ? teamToSeat(teamOf(active)) : null, activeUnitId: state.activeUnitId, canUndoMove: state.canUndoMove, pendingAttacks: clone(state.pendingAttacks), turnDeadlineMs: record.turnDeadlineMs, pausedRemainingTurnMs: record.pausedRemainingTurnMs, winnerTeam, winnerSeat: winnerTeam ? teamToSeat(winnerTeam) : null, finishReason: record.finishReason };
   }
 
   private toPvPEvents(events: GameEvent[], record: MatchRecord): PvPGameplayEvent[] {
